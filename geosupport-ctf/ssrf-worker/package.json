@@ -7,9 +7,7 @@
     "start": "node dist/worker.js",
     "dev": "ts-node worker.ts"
   },
-  "dependencies": {
-    "node-fetch": "^3.3.2"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.9.0",
     "typescript": "^5.6.3"

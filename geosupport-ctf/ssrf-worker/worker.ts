@@ -8,31 +8,29 @@
  *    http://127.0.0.1/flag.txt returns the flag.  No other container shares
  *    this loopback, so the flag is only reachable via SSRF through this worker.
  *
- * 2. Job queue processor — reads job files from the shared volume, makes the
- *    HTTP request (which may target 127.0.0.1), and writes results back.
+ * 2. HTTP job server — listens on 0.0.0.0:WORKER_PORT (default 4000) and
+ *    accepts POST /job requests from the web service.  Each request carries a
+ *    URL to fetch; the worker performs the fetch (which may target 127.0.0.1)
+ *    and returns the result synchronously in the HTTP response.
+ *    This replaces the previous file-based queue so the two services do not
+ *    need a shared volume (required for Railway deployment).
  *
  * Network isolation:
- *  - This container is on the `flag-net` network only (internal: true).
- *  - It cannot reach MongoDB, the web application, Nginx, or the admin bot.
- *  - It cannot reach the public internet.
- *  - The flag server binds only to 127.0.0.1 — not reachable by any other
+ *  - On Railway this container has no public domain — it is only reachable from
+ *    the web service over Railway's private network.
+ *  - The flag server binds only to 127.0.0.1 — not reachable from any other
  *    container, only by fetch() calls that originate inside this process.
  *
- * Protocol restrictions:
+ * Protocol restrictions on SSRF fetches:
  *  - Only HTTP and HTTPS are permitted.
  *  - Redirects are disabled.
  *  - Timeout: 10 seconds.
  *  - Response body limit: 128 KB.
  */
 
-import fs   from 'fs';
-import path from 'path';
 import http from 'http';
 
-const QUEUE_PATH  = process.env.QUEUE_PATH ?? '/var/queue';
-const JOBS_DIR    = path.join(QUEUE_PATH, 'jobs');
-const RESULTS_DIR = path.join(QUEUE_PATH, 'results');
-const POLL_MS     = 500;
+const WORKER_PORT = parseInt(process.env.WORKER_PORT ?? '4000', 10);
 const TIMEOUT_MS  = 10_000;
 const MAX_BYTES   = 128 * 1024; // 128 KB
 
@@ -78,36 +76,20 @@ function startFlagServer(): void {
   });
 }
 
-// ── Job queue processor ──────────────────────────────────────────────────────
-
-interface SSRFJob {
-  jobId: string;
-  url: string;
-  submittedAt: string;
-  requestedBy: string;
-}
+// ── SSRF fetch ───────────────────────────────────────────────────────────────
 
 interface SSRFResult {
-  jobId: string;
   status: 'ok' | 'error';
   statusCode?: number;
   body?: string;
   error?: string;
-  completedAt: string;
 }
 
-function ensureDirs(): void {
-  fs.mkdirSync(JOBS_DIR,    { recursive: true });
-  fs.mkdirSync(RESULTS_DIR, { recursive: true });
-}
-
-async function processJob(job: SSRFJob): Promise<void> {
-  console.log(`[worker] Processing job ${job.jobId} → ${job.url}`);
-
-  let result: SSRFResult;
+async function performFetch(url: string): Promise<SSRFResult> {
+  console.log(`[worker] Fetching → ${url}`);
 
   try {
-    const parsed = new URL(job.url);
+    const parsed = new URL(url);
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       throw new Error(`Unsupported protocol: ${parsed.protocol}`);
     }
@@ -117,13 +99,13 @@ async function processJob(job: SSRFJob): Promise<void> {
 
     let response: Response;
     try {
-      response = await fetch(job.url, {
-        method: 'GET',
+      response = await fetch(url, {
+        method:   'GET',
         redirect: 'manual',
-        signal: controller.signal,
+        signal:   controller.signal,
         headers: {
           'User-Agent': 'GeoSupport-Validator/1.0',
-          'Accept': '*/*',
+          'Accept':     '*/*',
         },
       });
     } finally {
@@ -155,75 +137,73 @@ async function processJob(job: SSRFJob): Promise<void> {
     const bodyBuf  = Buffer.concat(chunks.map(c => Buffer.from(c)));
     const bodyText = bodyBuf.toString('utf8') + (truncated ? '\n[... truncated]' : '');
 
-    result = {
-      jobId:       job.jobId,
-      status:      'ok',
-      statusCode:  response.status,
-      body:        bodyText,
-      completedAt: new Date().toISOString(),
-    };
-
-    console.log(`[worker] Job ${job.jobId} done — HTTP ${response.status}`);
+    console.log(`[worker] Done — HTTP ${response.status}`);
+    return { status: 'ok', statusCode: response.status, body: bodyText };
 
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[worker] Job ${job.jobId} error: ${msg}`);
-    result = {
-      jobId:       job.jobId,
-      status:      'error',
-      error:       msg,
-      completedAt: new Date().toISOString(),
-    };
+    console.error(`[worker] Fetch error: ${msg}`);
+    return { status: 'error', error: msg };
   }
-
-  fs.writeFileSync(
-    path.join(RESULTS_DIR, `${job.jobId}.json`),
-    JSON.stringify(result)
-  );
 }
 
-async function pollJobs(): Promise<void> {
-  ensureDirs();
-  const files = fs.readdirSync(JOBS_DIR).filter(f => f.endsWith('.json'));
+// ── HTTP job server ──────────────────────────────────────────────────────────
+// Accepts POST /job  { url: string }
+// Returns           { status, statusCode?, body?, error? }
+//
+// All other paths return 404.  The job server listens on 0.0.0.0 so the web
+// service can reach it over the Docker / Railway private network.
+// No auth is needed here because the job server is on an internal-only network
+// and has no public endpoint.
+function startJobServer(): void {
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/job') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        let url: string;
+        try {
+          const parsed = JSON.parse(body) as { url?: string };
+          if (!parsed.url || typeof parsed.url !== 'string') throw new Error('missing url');
+          url = parsed.url;
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid request body' }));
+          return;
+        }
 
-  for (const file of files) {
-    const jobPath    = path.join(JOBS_DIR, file);
-    const resultPath = path.join(RESULTS_DIR, file);
-
-    if (fs.existsSync(resultPath)) {
-      fs.unlinkSync(jobPath);
-      continue;
+        performFetch(url).then(result => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        }).catch(err => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', error: String(err) }));
+        });
+      });
+      return;
     }
 
-    let job: SSRFJob;
-    try {
-      job = JSON.parse(fs.readFileSync(jobPath, 'utf8')) as SSRFJob;
-    } catch {
-      fs.unlinkSync(jobPath);
-      continue;
-    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found\n');
+  });
 
-    const processingPath = jobPath + '.processing';
-    fs.renameSync(jobPath, processingPath);
+  server.listen(WORKER_PORT, '0.0.0.0', () => {
+    console.log(`[worker] Job server listening on 0.0.0.0:${WORKER_PORT}`);
+  });
 
-    await processJob(job);
-
-    if (fs.existsSync(processingPath)) fs.unlinkSync(processingPath);
-  }
+  server.on('error', (err: Error) => {
+    console.error('[worker] Job server error:', err);
+    process.exit(1);
+  });
 }
 
 // ── Startup ───────────────────────────────────────────────────────────────────
 (async () => {
   console.log('[worker] SSRF worker started');
-  console.log(`[worker] Queue path: ${QUEUE_PATH}`);
 
-  // Start the internal flag server on loopback before processing any jobs
+  // Start the internal flag server on loopback before accepting any jobs
   startFlagServer();
 
-  ensureDirs();
-
-  while (true) {
-    await pollJobs();
-    await new Promise(r => setTimeout(r, POLL_MS));
-  }
+  // Start the HTTP job server for the web service to call
+  startJobServer();
 })();

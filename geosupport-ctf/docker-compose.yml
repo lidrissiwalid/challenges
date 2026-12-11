@@ -3,10 +3,10 @@
 #
 # Network topology:
 #
-#   proxy-net : nginx  ↔ web
-#   app-net   : web    ↔ mongo
-#   bot-net   : bot    ↔ web  (internet access allowed for webhook exfil)
-#   flag-net  : ssrf-worker only (internal, no internet)
+#   proxy-net  : nginx  ↔ web
+#   app-net    : web    ↔ mongo
+#   bot-net    : bot    ↔ web  (internet access allowed for webhook exfil)
+#   worker-net : web    ↔ ssrf-worker (internal — web submits jobs via HTTP)
 #
 # The flag lives inside the ssrf-worker container on its loopback interface.
 # The player reaches it via SSRF: http://127.0.0.1/flag.txt
@@ -22,6 +22,8 @@ services:
       - proxy-net
     ports:
       - "${PUBLIC_PORT:-8080}:8080"
+    environment:
+      WEB_UPSTREAM: "web:3000"
     depends_on:
       - web
     restart: unless-stopped
@@ -39,8 +41,7 @@ services:
       - proxy-net
       - app-net
       - bot-net
-    volumes:
-      - queue-data:/var/queue
+      - worker-net
     environment:
       PORT:                 "3000"
       MONGO_URI:            "mongodb://${MONGO_INITDB_ROOT_USERNAME}:${MONGO_INITDB_ROOT_PASSWORD}@mongo:27017/${MONGO_INITDB_DATABASE}?authSource=admin"
@@ -48,11 +49,13 @@ services:
       ADMIN_SESSION_TOKEN:  "${ADMIN_SESSION_TOKEN}"
       SEED_USER_EMAIL:      "${SEED_USER_EMAIL}"
       SEED_USER_PASSWORD:   "${SEED_USER_PASSWORD}"
-      QUEUE_PATH:           "/var/queue"
+      SSRF_WORKER_URL:      "http://ssrf-worker:4000"
       NODE_ENV:             "production"
     depends_on:
       mongo:
         condition: service_healthy
+      ssrf-worker:
+        condition: service_started
     restart: unless-stopped
     cap_drop:
       - ALL
@@ -119,16 +122,17 @@ services:
   # ── SSRF worker + internal flag server ─────────────────────────────────────
   # The flag server binds to 127.0.0.1:80 inside this container only.
   # The player reaches it via SSRF: http://127.0.0.1/flag.txt
+  #
+  # The job server listens on 0.0.0.0:4000 and accepts POST /job from the web
+  # service over the worker-net network.  It has no public port binding.
   ssrf-worker:
     build: ./ssrf-worker
     networks:
-      - flag-net
-    volumes:
-      - queue-data:/var/queue
+      - worker-net
     environment:
-      QUEUE_PATH: "/var/queue"
-      FLAG:       "${FLAG}"
-      NODE_ENV:   "production"
+      WORKER_PORT: "4000"
+      FLAG:        "${FLAG}"
+      NODE_ENV:    "production"
     restart: unless-stopped
     cap_drop:
       - ALL
@@ -148,13 +152,11 @@ networks:
   bot-net:
     driver: bridge
     internal: false   # bot needs internet for external webhook exfiltration
-  flag-net:
+  worker-net:
     driver: bridge
-    internal: true    # ssrf-worker only, no internet
+    internal: true    # web ↔ ssrf-worker only, no internet
 
 # ── Volumes ───────────────────────────────────────────────────────────────────
 volumes:
   mongo-data:
-    driver: local
-  queue-data:
     driver: local

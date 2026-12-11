@@ -1,66 +1,69 @@
 /**
- * File-based job queue shared between the web application and the SSRF worker
- * via a Docker-managed volume.
+ * SSRF job queue — HTTP client
  *
- * The web app writes job files; the SSRF worker reads and processes them.
- * Result files flow back through the same volume.
+ * Sends the URL to the SSRF worker's job server over the private network and
+ * returns the result synchronously.  This replaces the previous file-based
+ * queue so the web service and ssrf-worker do not need a shared volume,
+ * which is incompatible with Railway's per-service volume model.
  *
- * File layout:
- *   QUEUE_PATH/jobs/<jobId>.json      — written by the web app
- *   QUEUE_PATH/results/<jobId>.json   — written by the SSRF worker
+ * The worker URL is configured via SSRF_WORKER_URL (e.g.
+ * http://ssrf-worker:4000 for Docker Compose or
+ * http://ssrf-worker.railway.internal:4000 for Railway).
+ *
+ * The public API (enqueueJob / pollResult) is kept identical to the original
+ * file-based version so the admin router needs no changes.  enqueueJob now
+ * stores the URL in a pending map and returns a UUID-like key; pollResult
+ * performs the actual HTTP request and resolves the result.
  */
 
-import fs from 'fs';
-import path from 'path';
-import { v4 as uuidv4 } from 'uuid';
-
-const QUEUE_PATH = process.env.QUEUE_PATH ?? '/var/queue';
-const JOBS_DIR   = path.join(QUEUE_PATH, 'jobs');
-const RESULTS_DIR = path.join(QUEUE_PATH, 'results');
-
-export interface SSRFJob {
-  jobId: string;
-  url: string;
-  submittedAt: string;
-  requestedBy: string; // 'admin' — only admin can enqueue
-}
+const WORKER_URL   = process.env.SSRF_WORKER_URL ?? 'http://ssrf-worker:4000';
+const JOB_ENDPOINT = `${WORKER_URL}/job`;
+const TIMEOUT_MS   = 15_000;
 
 export interface SSRFResult {
-  jobId: string;
   status: 'ok' | 'error';
   statusCode?: number;
   body?: string;
   error?: string;
-  completedAt: string;
 }
 
-export function ensureQueueDirs(): void {
-  fs.mkdirSync(JOBS_DIR,    { recursive: true });
-  fs.mkdirSync(RESULTS_DIR, { recursive: true });
-}
+// Pending job map: jobId → url
+const pending = new Map<string, string>();
+let counter = 0;
 
 export function enqueueJob(url: string): string {
-  ensureQueueDirs();
-  const jobId = uuidv4();
-  const job: SSRFJob = { jobId, url, submittedAt: new Date().toISOString(), requestedBy: 'admin' };
-  fs.writeFileSync(path.join(JOBS_DIR, `${jobId}.json`), JSON.stringify(job));
+  const jobId = `job-${Date.now()}-${++counter}`;
+  pending.set(jobId, url);
   return jobId;
 }
 
-export async function pollResult(jobId: string, timeoutMs = 15000): Promise<SSRFResult> {
-  const resultFile = path.join(RESULTS_DIR, `${jobId}.json`);
-  const deadline = Date.now() + timeoutMs;
+export async function pollResult(jobId: string): Promise<SSRFResult> {
+  const url = pending.get(jobId);
+  if (!url) throw new Error(`Unknown job: ${jobId}`);
+  pending.delete(jobId);
 
-  while (Date.now() < deadline) {
-    if (fs.existsSync(resultFile)) {
-      const raw = fs.readFileSync(resultFile, 'utf8');
-      return JSON.parse(raw) as SSRFResult;
-    }
-    await sleep(300);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetch(JOB_ENDPOINT, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ url }),
+      signal:  controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
   }
-  throw new Error('SSRF job timed out');
+
+  if (!response.ok) {
+    throw new Error(`SSRF worker returned HTTP ${response.status}`);
+  }
+
+  return response.json() as Promise<SSRFResult>;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+export function ensureQueueDirs(): void {
+  // No-op — no filesystem queue in the HTTP model
 }

@@ -20,8 +20,11 @@ RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 COPY --from=builder /build/dist ./dist
 
-RUN mkdir -p /var/queue/jobs /var/queue/results && chown -R worker:worker /app /var/queue
+RUN chown -R worker:worker /app
 
 USER worker
+
+# Job server port (default 4000)
+EXPOSE 4000
 
 CMD ["node", "dist/worker.js"]

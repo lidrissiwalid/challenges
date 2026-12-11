@@ -25,9 +25,6 @@ COPY public/ ./public/
 
 RUN chown -R app:app /app
 
-# Queue volume — must be writable by the app user
-RUN mkdir -p /var/queue/jobs /var/queue/results && chown -R app:app /var/queue
-
 USER app
 
 EXPOSE 3000

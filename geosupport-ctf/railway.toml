@@ -1,0 +1,62 @@
+# GeoSupport CTF — Railway configuration
+#
+# Each [[services]] entry maps to one Railway service.
+# Services communicate over Railway's private network at:
+#   http://<service-name>.railway.internal:<PORT>
+#
+# Environment variables that reference other services use Railway's
+# reference variable syntax: ${{ServiceName.VARIABLE_NAME}}
+#
+# Before deploying, set these variables in the Railway dashboard:
+#
+#   MongoDB service   (Railway managed MongoDB plugin — no manual vars needed)
+#
+#   web service:
+#     APP_SECRET            — random 32-byte hex string
+#     ADMIN_SESSION_TOKEN   — random 64-byte hex string
+#     SEED_USER_EMAIL       — alice@geosupport.local
+#     SEED_USER_PASSWORD    — random string
+#     MONGO_URI             — ${{MongoDB.MONGO_URL}}
+#     SSRF_WORKER_URL       — http://ssrf-worker.railway.internal:4000
+#     PORT                  — 3000
+#     NODE_ENV              — production
+#
+#   admin-bot service:
+#     APP_ORIGIN            — http://web.railway.internal:3000
+#     ADMIN_SESSION_TOKEN   — same value as web's ADMIN_SESSION_TOKEN
+#     BOT_POLL_INTERVAL_MS  — 8000
+#     BOT_VISIT_TIMEOUT_MS  — 15000
+#
+#   ssrf-worker service:
+#     FLAG                  — IGT{your_flag_here}
+#     WORKER_PORT           — 4000
+#     NODE_ENV              — production
+#
+#   nginx service:
+#     (no extra variables — receives public Railway domain)
+
+[build]
+  # Top-level build settings are unused; each service sets its own root dir.
+
+[[services]]
+  name       = "nginx"
+  rootDir    = "reverse-proxy"
+  # Give nginx the public domain in Railway dashboard → Settings → Networking
+  # Set the upstream to http://web.railway.internal:3000 by overriding
+  # the nginx.conf SSRF_WORKER_URL env var is not needed here.
+  #
+  # Note: Railway terminates TLS before nginx, so nginx sees plain HTTP on 8080.
+
+[[services]]
+  name       = "web"
+  rootDir    = "web"
+
+[[services]]
+  name       = "admin-bot"
+  rootDir    = "admin-bot"
+
+[[services]]
+  name       = "ssrf-worker"
+  rootDir    = "ssrf-worker"
+  # No public domain — reachable only over the private network from web.
+  # Do NOT generate a public domain for this service.
